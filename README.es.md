@@ -1,4 +1,4 @@
-# ximhai-rag (`hackaton-devf-llama`)
+# ximhai-rag
 
 [English](README.md) · **Español**
 
@@ -122,7 +122,7 @@ PYTHONPATH=src python3 eval/run_eval.py --suite routing --backend ollama --model
 ## Inicio rápido
 
 ```bash
-git clone https://github.com/lauro299/hackaton-devf-llama.git && cd hackaton-devf-llama
+git clone https://github.com/lauro299/ximhai-rag.git && cd ximhai-rag
 python -m venv .venv && source .venv/bin/activate
 pip install -e ".[api]"        # agrega ".[local]" o ".[train]" si corres modelos HF localmente
 cp .env.example .env           # configura LLM_BACKEND, LLM_BASE_URL / OLLAMA_URL, GUARD_ENABLED

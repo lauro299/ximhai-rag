@@ -1,4 +1,4 @@
-# ximhai-rag (`hackaton-devf-llama`)
+# ximhai-rag
 
 **English** · [Español](README.es.md)
 
@@ -123,7 +123,7 @@ Latest measured benchmark results on `eval/golden_dataset.jsonl` (42 cases total
 ## Quick start
 
 ```bash
-git clone https://github.com/lauro299/hackaton-devf-llama.git && cd hackaton-devf-llama
+git clone https://github.com/lauro299/ximhai-rag.git && cd ximhai-rag
 python -m venv .venv && source .venv/bin/activate
 pip install -e ".[api]"        # add ".[local]" or ".[train]" if running HF models locally
 cp .env.example .env           # configure LLM_BACKEND, LLM_BASE_URL / OLLAMA_URL, GUARD_ENABLED

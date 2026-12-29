@@ -4,7 +4,7 @@
 # (lau299/ximhai-embedder-es) the first time rag_cli.py runs.
 set -euo pipefail
 
-REPO="lauro299/hackaton-devf-llama"
+REPO="lauro299/ximhai-rag"
 TAG="v1.0-hackathon"
 DEST="${1:-book.db}"
 
