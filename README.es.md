@@ -22,31 +22,32 @@ Este proyecto convierte las 321 páginas escaneadas de *Colección Ximhai. Nuest
 
 ## Arquitectura
 
+### 1. Ingesta Offline y Fine-Tuning del Embedder
+
 ```mermaid
 flowchart LR
-    subgraph Ingesta["Ingesta offline"]
-        A[321 páginas escaneadas<br/>resources/NNN.jpg] -->|Qwen3-VL-8B<br/>extract_text.py| B[Markdown<br/>un bloque por página]
-        B -->|parser del Índice impreso<br/>build_index.py| C[Campo formativo → Proyecto<br/>rangos de páginas]
-        B -->|chunks ~80 palabras<br/>etiquetado de 22 fases| D[Chunks con<br/>page_start / page_end]
-        D -->|embedder fine-tuneado| E[(book.db<br/>sqlite-vec + FTS5)]
-        C --> E
-    end
+    A["321 páginas escaneadas<br/>resources/NNN.jpg"] -->|"Qwen3-VL-8B<br/>extract_text.py"| B["Markdown<br/>marcadores de página"]
+    B -->|"Índice impreso + 22 fases<br/>build_index.py"| C["Chunks estructurados<br/>~80 palabras + páginas"]
+    C -->|"ximhai-embedder-es<br/>split agrupado sin fuga"| D[("book.db<br/>sqlite-vec + FTS5")]
+```
 
-    subgraph Runtime["Runtime del agente (src/ximhai/)"]
-        U[Mensaje] --> CH[CLI / FastAPI / WhatsApp]
-        CH --> G1[Seguridad entrada<br/>escalamiento · regex injection · Llama Guard 3]
-        G1 -->|allow| MEM[(ConversationStore<br/>ventana SQLite)]
-        MEM --> LLM[LLMClient<br/>OpenAI-compat · Ollama · Transformers]
-        LLM -->|tool-calling nativo| T{5 tools}
-        T --> T1[listar_proyectos]
-        T --> T2[buscar_metadato]
-        T --> T3[mostrar_texto_citado]
-        T --> T4[listar_fases_proyecto]
-        T --> T5[responder_contenido]
-        T5 --> E
-        T1 & T2 & T3 & T4 & T5 --> G2[Seguridad salida<br/>Llama Guard 3]
-        G2 --> OUT[Respuesta + traza JSON]
-    end
+### 2. Runtime del Agente (`src/ximhai/`)
+
+```mermaid
+flowchart TD
+    U["Mensaje del usuario<br/>CLI · FastAPI /chat · WhatsApp /webhook"] --> G1["Guardrails de entrada<br/>escalamiento · regex injection · Llama Guard 3"]
+    G1 -->|"escalate / block"| EARLY["Respuesta inmediata<br/>(bloqueos no contaminan historial)"]
+    G1 -->|"allow"| MEM[("ConversationStore<br/>ventana SQLite")]
+    MEM --> LLM["LLMClient (tool-calling)<br/>OpenAI-compat · Ollama · Transformers"]
+    LLM --> ROUTER{"Herramienta elegida"}
+
+    ROUTER -->|"Estructura / Metadatos / Cita"| DET["Tools deterministas SQL<br/>listar_proyectos · buscar_metadato<br/>mostrar_texto_citado · listar_fases_proyecto"]
+    ROUTER -->|"Pregunta de contenido"| RAG["responder_contenido<br/>título → RRF (sqlite-vec + BM25)<br/>ventana ±5 → proyecto completo"]
+
+    DET --> DB[("book.db")]
+    RAG --> DB
+    DB --> G2["Guardrails de salida<br/>Llama Guard 3"]
+    G2 --> OUT["Respuesta + traza JSON de observabilidad"]
 ```
 
 Ver [docs/architecture.md](docs/architecture.md) para los ADRs con cada decisión técnica.

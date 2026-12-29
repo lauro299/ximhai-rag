@@ -23,31 +23,32 @@ a Mexican secondary-school textbook, into a Spanish conversational agent accessi
 
 ## Architecture
 
+### 1. Offline Ingestion & Embedder Fine-Tuning
+
 ```mermaid
 flowchart LR
-    subgraph Ingestion["Offline ingestion"]
-        A[321 page scans<br/>resources/NNN.jpg] -->|Qwen3-VL-8B<br/>extract_text.py| B[Markdown<br/>one block per page]
-        B -->|printed Índice parser<br/>build_index.py| C[Campo formativo → Proyecto<br/>page ranges]
-        B -->|~80-word chunks<br/>22-phase tagging| D[Chunks with<br/>page_start / page_end]
-        D -->|fine-tuned embedder| E[(book.db<br/>sqlite-vec + FTS5)]
-        C --> E
-    end
+    A["321 Page Scans<br/>resources/NNN.jpg"] -->|"Qwen3-VL-8B<br/>extract_text.py"| B["Markdown<br/>page markers"]
+    B -->|"Printed Índice + 22 phases<br/>build_index.py"| C["Structured Chunks<br/>~80 words + page range"]
+    C -->|"ximhai-embedder-es<br/>grouped-split fine-tuning"| D[("book.db<br/>sqlite-vec + FTS5")]
+```
 
-    subgraph Runtime["Agent runtime (src/ximhai/)"]
-        U[User message] --> CH[CLI / FastAPI / WhatsApp]
-        CH --> G1[Safety input<br/>escalation · injection regex · Llama Guard 3]
-        G1 -->|allow| MEM[(ConversationStore<br/>SQLite window)]
-        MEM --> LLM[LLMClient<br/>OpenAI-compat · Ollama · Transformers]
-        LLM -->|native tool-calling| T{5 tools}
-        T --> T1[listar_proyectos]
-        T --> T2[buscar_metadato]
-        T --> T3[mostrar_texto_citado]
-        T --> T4[listar_fases_proyecto]
-        T --> T5[responder_contenido]
-        T5 --> E
-        T1 & T2 & T3 & T4 & T5 --> G2[Safety output<br/>Llama Guard 3]
-        G2 --> OUT[Reply + JSON trace]
-    end
+### 2. Online Agent Runtime (`src/ximhai/`)
+
+```mermaid
+flowchart TD
+    U["User Message<br/>CLI · FastAPI /chat · WhatsApp /webhook"] --> G1["Input Guardrails<br/>escalation · injection regex · Llama Guard 3"]
+    G1 -->|"escalate / block"| EARLY["Immediate Handoff or Refusal<br/>(blocked input not saved)"]
+    G1 -->|"allow"| MEM[("ConversationStore<br/>SQLite window")]
+    MEM --> LLM["LLMClient (tool-calling)<br/>OpenAI-compat · Ollama · Transformers"]
+    LLM --> ROUTER{"Selected Tool"}
+
+    ROUTER -->|"Structure / Metadata / Quote"| DET["Deterministic SQL Tools<br/>listar_proyectos · buscar_metadato<br/>mostrar_texto_citado · listar_fases_proyecto"]
+    ROUTER -->|"Content Question"| RAG["responder_contenido<br/>title match → RRF (sqlite-vec + BM25)<br/>adaptive ±5 window → full project"]
+
+    DET --> DB[("book.db")]
+    RAG --> DB
+    DB --> G2["Output Guardrails<br/>Llama Guard 3"]
+    G2 --> OUT["Reply + JSON Observability Trace"]
 ```
 
 See [docs/architecture.md](docs/architecture.md) for concise ADRs covering every major design choice.

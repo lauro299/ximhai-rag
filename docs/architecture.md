@@ -2,6 +2,36 @@
 
 This document summarizes the key engineering decisions behind `ximhai-rag` and why alternatives were rejected.
 
+## System Overview
+
+### 1. Offline Ingestion & Embedder Fine-Tuning
+
+```mermaid
+flowchart LR
+    A["321 Page Scans<br/>resources/NNN.jpg"] -->|"Qwen3-VL-8B<br/>extract_text.py"| B["Markdown<br/>page markers"]
+    B -->|"Printed Índice + 22 phases<br/>build_index.py"| C["Structured Chunks<br/>~80 words + page range"]
+    C -->|"ximhai-embedder-es<br/>grouped-split fine-tuning"| D[("book.db<br/>sqlite-vec + FTS5")]
+```
+
+### 2. Online Agent Runtime (`src/ximhai/`)
+
+```mermaid
+flowchart TD
+    U["User Message<br/>CLI · FastAPI /chat · WhatsApp /webhook"] --> G1["Input Guardrails<br/>escalation · injection regex · Llama Guard 3"]
+    G1 -->|"escalate / block"| EARLY["Immediate Handoff or Refusal<br/>(blocked input not saved)"]
+    G1 -->|"allow"| MEM[("ConversationStore<br/>SQLite window")]
+    MEM --> LLM["LLMClient (tool-calling)<br/>OpenAI-compat · Ollama · Transformers"]
+    LLM --> ROUTER{"Selected Tool"}
+
+    ROUTER -->|"Structure / Metadata / Quote"| DET["Deterministic SQL Tools<br/>listar_proyectos · buscar_metadato<br/>mostrar_texto_citado · listar_fases_proyecto"]
+    ROUTER -->|"Content Question"| RAG["responder_contenido<br/>title match → RRF (sqlite-vec + BM25)<br/>adaptive ±5 window → full project"]
+
+    DET --> DB[("book.db")]
+    RAG --> DB
+    DB --> G2["Output Guardrails<br/>Llama Guard 3"]
+    G2 --> OUT["Reply + JSON Observability Trace"]
+```
+
 ## ADR-01: Reconstruct hierarchy from the printed Índice, not Markdown headings
 - **Context:** VLM transcription (`Qwen3-VL-8B-Instruct`) produced inconsistent `#`/`##` heading levels (whole paragraphs labeled as headings).
 - **Decision:** Parse the book's printed table of contents (`# Índice`) as the source of truth for `campo_formativo` → `proyecto` page ranges.
