@@ -9,8 +9,12 @@ data/embedder_finetune_*.jsonl
 
 # --- Generated artifacts (download from the GitHub Release / HF Hub) ---
 *.db
+*.db-*
 *.db-journal
 *.db.bak
+wa_state.db
+wa_state.db-*
+eval/results/
 models/
 *.safetensors
 *.bin
@@ -25,9 +29,13 @@ __pycache__/
 venv/
 .env
 .env.*
+!.env.example
 *.egg-info/
 .pytest_cache/
+.ruff_cache/
 .ipynb_checkpoints/
+dist/
+build/
 
 # --- Hugging Face / torch caches ---
 .cache/

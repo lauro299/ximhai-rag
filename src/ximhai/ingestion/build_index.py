@@ -1,46 +1,27 @@
-"""Parsea el Indice impreso de resultado.md, trocea el contenido de cada
-Proyecto en chunks embebibles y los guarda en una base SQLite (sqlite-vec)
-con sus embeddings, listos para busqueda por similitud.
+"""Parsea el Índice impreso de un libro transcrito a Markdown, trocea el
+contenido de cada Proyecto en chunks etiquetados por fase pedagógica y los
+guarda en SQLite (sqlite-vec + FTS5/BM25).
 """
 
+from __future__ import annotations
+
 import argparse
+import logging
 import re
 import sqlite3
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
-import sqlite_vec
-from sentence_transformers import SentenceTransformer
+logger = logging.getLogger(__name__)
 
 EMBEDDING_MODEL_NAME = "paraphrase-multilingual-MiniLM-L12-v2"
 CHUNK_TARGET_WORDS = 80
-
-# Modelos E5 (intfloat/multilingual-e5-*) fueron entrenados exigiendo estos
-# prefijos en el texto de entrada -- omitirlos degrada mucho la calidad del
-# embedding. Los modelos "plain" (MiniLM, paraphrase-*) no los necesitan.
 E5_PASSAGE_PREFIX = "passage: "
 
-# El libro usa TRES esquemas de fases pedagogicas distintos segun el tipo de
-# Proyecto (confirmado escaneando los headings reales de los 38 Proyectos, no
-# solo los de "Lenguajes" con los que se origino esta lista):
-#   - "Lenguajes": Identificacion..Consideracion y avances (el esquema
-#     original, unico que esta lista cubria antes de este fix).
-#   - "indagacion cientifica" (varios Proyectos de Saberes y pensamiento
-#     cientifico y de De lo Humano y lo comunitario): Sensibilizacion..
-#     Autorreflexion.
-#   - "sociocritico" (Etica naturaleza y sociedad): Problematica..Valorando
-#     mis pasos.
-# Sin las ultimas dos, detect_fase() nunca matcheaba nada fuera de
-# "Lenguajes" y chunk.fase quedaba NULL en 27/38 Proyectos (confirmado
-# contando chunks tageados por proyecto en book.db).
-#
-# Cada fase mapea a una lista de variantes textuales -- el VLM transcribe la
-# misma fase con pequeñas diferencias reales entre Proyectos (no solo ruido
-# de OCR al azar): "construccion Y comprobacion" vs "construccion Y/O
-# comprobacion" vs "construccion O comprobacion" son las tres formas reales
-# que aparecen en el libro impreso, igual que "registro de experiencia" vs
-# "registro de LA experiencia". No se persiguen erratas de un solo caso (ej.
-# "Reconoczamos", "SENSABILIZACIÓN") -- esas son ruido puntual del VLM, no
-# variantes sistematicas del esquema.
+# El libro usa TRES esquemas de fases pedagógicas distintos según el tipo de
+# Proyecto (confirmado escaneando los headings reales de los 38 Proyectos):
+#   - "Lenguajes": Identificación..Consideración y avances
+#   - "indagación científica": Sensibilización..Autorreflexión
+#   - "sociocrítico": Problemática..Valorando mis pasos
 FASE_ALIASES: dict[str, list[str]] = {
     # Esquema "Lenguajes"
     "Identificación": ["identificación"],
@@ -73,34 +54,22 @@ FASE_ALIASES: dict[str, list[str]] = {
     "Valorando mis pasos": ["valorando mis pasos", "valorando más pasos"],
 }
 
-# Margen de caracteres permitido entre el heading completo y la variante que
-# matcheo -- suficiente para prefijos/puntuacion ("1. Comunicación") pero no
-# tanto como para que fases con nombres cortos y genericos (ej.
-# "Comunicación") matcheen dentro de titulos de Proyecto largos que
-# casualmente contienen esa palabra (ej. el propio titulo del Proyecto
-# "Colaboración, comunicación y satisfacción en el logro de metas comunes",
-# que de otro modo se auto-tagearia como fase "Comunicación" antes de que
-# empiece el contenido real).
+FASE_NAMES: list[str] = list(FASE_ALIASES.keys())
+
+# Margen permitido entre el heading completo y el alias que matcheó: evita que
+# fases cortas (ej. "Comunicación") se activen dentro de títulos largos.
 FASE_MATCH_SLACK = 20
 
 PAGE_MARKER_RE = re.compile(r"<!-- fuente: (\d+)\.jpg -->")
 ENTRY_LINE_RE = re.compile(r"^(.*?)\s*\.{2,}\s*(\d{1,3})\s*$")
 HEADING_RE = re.compile(r"^#{1,6}\s*(.+?)\s*$")
-# Ademas de "# Heading"/"## Heading", el VLM a veces marca un heading de fase
-# solo con negritas ("**Recuperación**", parrafo aislado, sin '#') -- sin
-# esto detect_fase() lo ignora en silencio y la fase vigente se queda pegada
-# en la anterior (confirmado: 31/38 Proyectos sin NINGUN chunk tageado
-# "Recuperación", con el heading real presente en resultado.md pero nunca
-# detectado). Exige que el parrafo sea EXACTAMENTE "**texto**" -- no basta
-# con que empiece en negritas -- para no tocar parrafos como "**Nota:**
-# cuidado con..." que traen mas contenido despues del cierre.
 BOLD_HEADING_RE = re.compile(r"^\*\*\s*(.+?)\s*\*\*$")
 SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+")
 
 
 @dataclass
 class IndexEntry:
-    kind: str  # "campo" o "proyecto"
+    kind: str  # "campo", "proyecto" o "indice"
     title: str
     page_start: int
     campo_formativo: str | None = None
@@ -116,7 +85,7 @@ class Chunk:
 
 
 def load_pages(text: str) -> list[tuple[int, str]]:
-    """Divide resultado.md en (numero_de_pagina, texto_de_pagina) usando los
+    """Divide el Markdown en (numero_de_pagina, texto_de_pagina) usando los
     comentarios `<!-- fuente: NNN.jpg -->`, en el orden en que aparecen."""
     matches = list(PAGE_MARKER_RE.finditer(text))
     pages = []
@@ -128,10 +97,39 @@ def load_pages(text: str) -> list[tuple[int, str]]:
     return pages
 
 
-def parse_indice(text: str) -> list[IndexEntry]:
+def _extract_index_block(text: str, first_content_page: int | None = None) -> str:
+    """Extrae el bloque de texto del Índice sin depender de un número de página
+    hardcodeado. Si `first_content_page` es None, detecta el fin del Índice al
+    encontrar el primer marcador de página >= la menor página listada en las
+    entradas del propio Índice."""
     heading_pos = text.index("# Índice")
-    first_content_marker = re.search(r"<!-- fuente: 014\.jpg -->", text)
-    block = text[heading_pos:first_content_marker.start()]
+    tail = text[heading_pos:]
+
+    if first_content_page is not None:
+        marker = re.search(rf"<!-- fuente: 0*{first_content_page}\.jpg -->", tail)
+        return tail[: marker.start()] if marker else tail
+
+    lines: list[str] = []
+    min_entry_page: int | None = None
+    for raw_line in tail.splitlines():
+        page_match = PAGE_MARKER_RE.search(raw_line)
+        if page_match and min_entry_page is not None:
+            page_num = int(page_match.group(1))
+            if page_num >= min_entry_page:
+                break
+        entry_match = ENTRY_LINE_RE.match(raw_line.strip())
+        if entry_match:
+            page = int(entry_match.group(2))
+            if min_entry_page is None or page < min_entry_page:
+                min_entry_page = page
+        lines.append(raw_line)
+    return "\n".join(lines)
+
+
+def parse_indice(text: str, first_content_page: int | None = None) -> list[IndexEntry]:
+    """Parsea las entradas del Índice impreso y devuelve la lista ordenada por
+    `page_start`."""
+    block = _extract_index_block(text, first_content_page=first_content_page)
 
     entries: list[IndexEntry] = []
     current_campo: str | None = None
@@ -161,16 +159,7 @@ def parse_indice(text: str) -> list[IndexEntry]:
 
 
 def assign_page_ranges(entries: list[IndexEntry], last_page: int, indice_page: int) -> list[IndexEntry]:
-    """El page_end de cada entrada es el page_start de la siguiente menos 1
-    (la ultima llega hasta la ultima pagina del libro). Ademas antepone un
-    bloque de portada/presentacion (paginas 0 hasta el Indice) y separa el
-    Indice impreso (paginas indice_page..primera entrada) como su propio
-    bloque de kind="indice": su texto crudo repite literalmente los titulos
-    de cada Proyecto, así que si se trocea junto con el resto contamina la
-    busqueda semantica (cualquier pregunta parecida a un titulo de Proyecto
-    matchea tambien su propia linea del Indice). Ya esta capturado en las
-    tablas campo_formativo/proyecto, por lo que no se pierde nada al
-    excluirlo del vector store (ver kind != "proyecto" en main())."""
+    """Asigna `page_end` contiguo y separa portada/presentación e Índice."""
     for i, entry in enumerate(entries):
         entry.page_end = entries[i + 1].page_start - 1 if i + 1 < len(entries) else last_page
 
@@ -218,10 +207,7 @@ def strip_heading_markup(paragraph: str) -> str:
 
 
 def is_low_quality(text: str) -> bool:
-    """Descarta ruido de OCR/VLM: parrafos vacios o dominados por palabras sin
-    letras (p. ej. paginas alucinadas como '- \\n\\n- \\n\\n- ...'). Se mide por
-    palabra, no por caracter, para no penalizar lineas de indice con lideres de
-    puntos ("Titulo .................... 14")."""
+    """Descarta ruido de OCR/VLM (párrafos vacíos o dominados por símbolos)."""
     words = text.split()
     if not words:
         return True
@@ -229,8 +215,12 @@ def is_low_quality(text: str) -> bool:
     return alphabetic_words / len(words) < 0.5
 
 
-def units_for_page(page_num: int, page_text: str, current_fase: str | None) -> tuple[list[tuple[str, int, str | None]], str | None]:
-    """Devuelve unidades encadenables (texto, pagina, fase) para una pagina,
+def units_for_page(
+    page_num: int,
+    page_text: str,
+    current_fase: str | None,
+) -> tuple[list[tuple[str, int, str | None]], str | None]:
+    """Devuelve unidades encadenables (texto, pagina, fase) para una página,
     actualizando la fase vigente cuando detecta un encabezado conocido."""
     units = []
     for paragraph in split_paragraphs(page_text):
@@ -263,7 +253,7 @@ def chunk_entry(entry: IndexEntry, pages_by_num: dict[int, str]) -> list[Chunk]:
     chunks: list[Chunk] = []
     buffer: list[tuple[str, int, str | None]] = []
 
-    def flush():
+    def flush() -> None:
         if not buffer:
             return
         fase_weights: dict[str | None, int] = {}
@@ -299,6 +289,8 @@ def build_database(
     embeddings,
     embedding_dim: int,
 ) -> None:
+    import sqlite_vec
+
     conn = sqlite3.connect(db_path)
     conn.enable_load_extension(True)
     sqlite_vec.load(conn)
@@ -337,9 +329,7 @@ def build_database(
         );
         """
     )
-    conn.execute(
-        f"CREATE VIRTUAL TABLE chunk_vec USING vec0(embedding float[{embedding_dim}])"
-    )
+    conn.execute(f"CREATE VIRTUAL TABLE chunk_vec USING vec0(embedding float[{embedding_dim}])")
     conn.execute(
         "CREATE VIRTUAL TABLE chunk_fts USING fts5("
         "text, content='chunk', content_rowid='id', "
@@ -387,20 +377,31 @@ def build_database(
 
 
 def main() -> None:
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--input", default="resultado.md", help="Markdown fuente")
     parser.add_argument("--output", default="book.db", help="Base SQLite de salida")
     parser.add_argument(
-        "--model", default=EMBEDDING_MODEL_NAME,
+        "--model",
+        default=EMBEDDING_MODEL_NAME,
         help="Modelo de sentence-transformers a usar para los embeddings",
     )
     parser.add_argument(
-        "--e5", action="store_true",
-        help="Antepone 'passage: ' a cada chunk antes de embeber (requerido por los modelos intfloat/multilingual-e5-*)",
+        "--first-content-page",
+        type=int,
+        default=None,
+        help="Página impresa donde inicia el contenido (opcional; se detecta automáticamente si se omite)",
+    )
+    parser.add_argument(
+        "--e5",
+        action="store_true",
+        help="Antepone 'passage: ' a cada chunk (requerido por intfloat/multilingual-e5-*)",
     )
     args = parser.parse_args()
 
-    text = open(args.input, encoding="utf-8").read()
+    with open(args.input, encoding="utf-8") as f:
+        text = f.read()
 
     pages = load_pages(text)
     pages_by_num = dict(pages)
@@ -408,33 +409,31 @@ def main() -> None:
 
     heading_pos = text.index("# Índice")
     markers_before = [m for m in PAGE_MARKER_RE.finditer(text) if m.start() < heading_pos]
-    indice_page = int(markers_before[-1].group(1))
+    indice_page = int(markers_before[-1].group(1)) if markers_before else 0
 
-    entries = parse_indice(text)
+    entries = parse_indice(text, first_content_page=args.first_content_page)
     entries = assign_page_ranges(entries, last_page, indice_page)
 
     entry_chunks: dict[int, list[Chunk]] = {}
     for entry in entries:
         if entry.kind != "proyecto":
-            continue  # paginas divisorias de Campo formativo y el Indice crudo son ruido/redundantes
+            continue
         entry_chunks[id(entry)] = chunk_entry(entry, pages_by_num)
 
     flat_chunks = [c for chunks in entry_chunks.values() for c in chunks]
-    print(f"Entradas del indice: {len(entries)}")
-    print(f"Chunks generados: {len(flat_chunks)}")
+    logger.info("Entradas del índice: %d | Chunks generados: %d", len(entries), len(flat_chunks))
+
+    from sentence_transformers import SentenceTransformer
 
     model = SentenceTransformer(args.model)
     texts = [c.text for c in flat_chunks]
     if args.e5:
         texts = [E5_PASSAGE_PREFIX + t for t in texts]
-    embeddings = model.encode(
-        texts,
-        normalize_embeddings=True,
-        show_progress_bar=True,
-    )
+    embeddings = model.encode(texts, normalize_embeddings=True, show_progress_bar=True)
 
-    build_database(args.output, entries, entry_chunks, embeddings, model.get_embedding_dimension())
-    print(f"Base de datos escrita en: {args.output} (modelo: {args.model}, dim: {model.get_embedding_dimension()})")
+    dim = model.get_embedding_dimension()
+    build_database(args.output, entries, entry_chunks, embeddings, dim)
+    logger.info("Base escrita en: %s (modelo: %s, dim: %d)", args.output, args.model, dim)
 
 
 if __name__ == "__main__":

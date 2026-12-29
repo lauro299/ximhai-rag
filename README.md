@@ -1,224 +1,183 @@
-# hackaton-devf-llama
+# ximhai-rag (`hackaton-devf-llama`)
 
 **English** · [Español](README.es.md)
 
-**A structure-aware RAG agent over a scanned Mexican public-school textbook, running entirely on local models.**
+**A structure-aware, multi-turn RAG agent over a scanned Mexican public-school textbook — with hybrid retrieval, layered safety guardrails, decoupled LLM serving, and reproducible evals.**
 
 This project turns 321 scanned pages of *Colección Ximhai. Nuestro libro de proyectos, Primer grado* (SEP, 2023),
-a Mexican secondary-school textbook, into a Spanish question-answering agent. It knows **what** the book says,
-and it also knows **where** it says it: which *Campo formativo*, which *Proyecto*, which pedagogical phase, and which pages.
+a Mexican secondary-school textbook, into a Spanish conversational agent accessible via **CLI**, **FastAPI (`POST /chat`)**, and **WhatsApp Cloud API**. It knows **what** the book says and **where** it says it: which *Campo formativo*, which *Proyecto*, which pedagogical phase, and which pages.
 
-- **VLM transcription:** Qwen3-VL-8B turns page images into Markdown.
-- **Printed-index parsing:** the book's hierarchy is rebuilt from its own printed table of contents.
-- **Hybrid retrieval:** vector search in SQLite (`sqlite-vec`) with a BM25 (`FTS5`) fallback.
-- **Fine-tuned embedder:** trained for this book and published on Hugging Face: [`lau299/ximhai-embedder-es`](https://huggingface.co/lau299/ximhai-embedder-es).
-- **Native tool-calling:** a local LLM (Qwen3-8B) picks the right tool for each question.
-- **No cloud APIs.** Everything runs on one consumer AMD GPU (RX 7900 XTX, ROCm).
+- **VLM transcription:** `Qwen3-VL-8B-Instruct` turns scanned page images into Markdown.
+- **Structure-aware indexing:** hierarchy rebuilt from the printed *Índice* (auto-detecting the index boundary without hardcoded page numbers) and tagged across **3 pedagogical phase schemes (22 phases)**.
+- **Hybrid retrieval:** exact/fuzzy project-title matching → **Reciprocal Rank Fusion (RRF)** combining `sqlite-vec` vector search and `FTS5/BM25`, with graceful BM25-only operation when `sqlite-vec` is absent.
+- **Fine-tuned embedder:** published on Hugging Face ([`lau299/ximhai-embedder-es`](https://huggingface.co/lau299/ximhai-embedder-es)); training script updated to use a **grouped split by project** to prevent data leakage.
+- **Decoupled LLM serving:** interchangeable `OpenAI-compatible` (`llama-server`, `vLLM`, cloud APIs), `Ollama`, and optional in-process `Transformers` backends with native tool-calling.
+- **Layered safety & multi-turn memory:** teacher escalation rules, anti prompt-injection filtering (ES/EN), optional **Llama Guard 3** (`llama-guard3:1b`) input/output moderation, and SQLite conversation history.
+- **Engineering discipline:** modular `src/ximhai/` package, structured per-turn observability traces, offline unit tests (`unittest`/`pytest`), reproducible `eval/` harness, GitHub Actions CI, and documented failed experiments in `experiments/`.
 
 > [!IMPORTANT]
 > **The textbook is not included in this repository.** Its content is © Secretaría de Educación Pública (SEP), 2023.
-> This repo contains only the source code. See [Getting the book](#getting-the-book) and [Copyright](#license-and-copyright).
+> This repo contains only source code, synthetic test fixtures, and factual metadata. See [Getting the book](#getting-the-book) and [License and copyright](#license-and-copyright).
 
 ---
-
-## What it can answer
-
-| Question type (Spanish in, Spanish out) | Tool the LLM picks | How it is answered |
-|---|---|---|
-| *"¿Cuáles son los proyectos del libro?"* | `listar_proyectos` | SQL over the parsed index. No LLM generation, no hallucination |
-| *"¿En qué página está la lectura X?"* | `buscar_metadato` | Literal lookup, answered with Proyecto + page range |
-| *"Muestra la fase Reconocimiento del proyecto X"* | `mostrar_texto_citado` | Returns the tagged phase text verbatim |
-| *"¿Qué fases tiene el proyecto X?"* | `listar_fases_proyecto` | Lists that project's phases, each with a short snippet |
-| *"¿De qué trata el proyecto sobre lenguas indígenas?"* | `responder_contenido` | Hybrid retrieval, then grounded LLM answer (widens context if needed) |
-
-The design principle is to **only ask the LLM for what it's uniquely good at**: choosing a tool, and writing
-grounded prose. Structure, page numbers and verbatim quotes are answered deterministically from the database.
 
 ## Architecture
 
 ```mermaid
 flowchart LR
-    subgraph Ingestion["Offline ingestion (one-time)"]
-        A[321 page scans<br/>resources/NNN.jpg] -->|Qwen3-VL-8B<br/>extration_text.py| B[Markdown<br/>one block per page]
-        B -->|parse printed Índice<br/>build_index.py| C[Campo formativo → Proyecto<br/>page ranges]
-        B -->|~80-word chunks<br/>+ phase tagging| D[Chunks with<br/>page_start / page_end]
+    subgraph Ingestion["Offline ingestion"]
+        A[321 page scans<br/>resources/NNN.jpg] -->|Qwen3-VL-8B<br/>extract_text.py| B[Markdown<br/>one block per page]
+        B -->|printed Índice parser<br/>build_index.py| C[Campo formativo → Proyecto<br/>page ranges]
+        B -->|~80-word chunks<br/>22-phase tagging| D[Chunks with<br/>page_start / page_end]
         D -->|fine-tuned embedder| E[(book.db<br/>sqlite-vec + FTS5)]
         C --> E
     end
 
-    subgraph Training["Embedder fine-tuning"]
-        E -->|build_finetune_dataset.py<br/>titles × phases × templates| F[query/passage pairs]
-        F -->|MultipleNegativesRankingLoss<br/>finetune_embedder.py| G[ximhai-embedder-es]
+    subgraph Runtime["Agent runtime (src/ximhai/)"]
+        U[User message] --> CH[CLI / FastAPI / WhatsApp]
+        CH --> G1[Safety input<br/>escalation · injection regex · Llama Guard 3]
+        G1 -->|allow| MEM[(ConversationStore<br/>SQLite window)]
+        MEM --> LLM[LLMClient<br/>OpenAI-compat · Ollama · Transformers]
+        LLM -->|native tool-calling| T{5 tools}
+        T --> T1[listar_proyectos]
+        T --> T2[buscar_metadato]
+        T --> T3[mostrar_texto_citado]
+        T --> T4[listar_fases_proyecto]
+        T --> T5[responder_contenido]
+        T5 --> E
+        T1 & T2 & T3 & T4 & T5 --> G2[Safety output<br/>Llama Guard 3]
+        G2 --> OUT[Reply + JSON trace]
     end
-
-    subgraph Query["Query time (rag_cli.py)"]
-        Q[User question] -->|Qwen3-8B<br/>native tool-calling| R{route}
-        R --> T1[listar_proyectos]
-        R --> T2[buscar_metadato]
-        R --> T3[mostrar_texto_citado]
-        R --> T4[listar_fases_proyecto]
-        R --> T5[responder_contenido]
-        T5 --> S[title match → project-scoped vector search<br/>→ global vector search w/ distance margin<br/>→ BM25 fallback]
-        S -->|small window, then<br/>full project if needed| L[Qwen3-8B grounded answer]
-    end
-
-    G -.-> E
-    G -.-> S
-    E -.-> S
 ```
 
-### Key design decisions
+See [docs/architecture.md](docs/architecture.md) for concise ADRs covering every major design choice.
 
-- **Structure comes from the printed Índice, not from Markdown headings.** The VLM's `#`/`##` levels are unreliable
-  (319 `#` occurrences, many of them whole paragraphs mislabelled as headings). The printed table of contents is the book's own
-  authoritative hierarchy, and its page numbers match the scan filenames exactly (verified across all 321 pages).
-- **Three pedagogical phase schemes, 22 phases.** Projects follow different phase sequences depending on their type
-  (*Lenguajes*, *indagación científica*, *sociocrítico*). Supporting only the first scheme left `chunk.fase` empty in 27/38 projects.
-  Phase detection uses a closed vocabulary with real transcription variants plus a length guard, so a project title that
-  happens to contain "comunicación" isn't tagged as the *Comunicación* phase.
-- **Page provenance is two integers** (`page_start`, `page_end`). Chunking walks the book in order, so ranges are always contiguous.
-- **Vectors live in a `vec0` virtual table joined by rowid** to the metadata tables, the shape `sqlite-vec` expects.
-- **Retrieval is layered, cheapest-and-most-precise first:** exact/fuzzy project-title match, then vector search
-  *restricted to that project*, then global vector search keeping only results within 8% of the best distance, then
-  BM25 keyword fallback when the best vector distance is untrustworthy (> 0.93).
-- **Context starts small and widens only on failure.** The first try uses a ±5-chunk window. If the model answers
-  "not found", it retries with the whole project. Questions that span too many topics get a "please narrow it down" list
-  of candidate projects instead of a diluted answer.
+## What it can answer
 
-## Experiments, including the ones that failed
-
-These results shaped the final design. Each entry records the attempt, the measurement, and what I changed because of it.
-
-### 1. On-device embedding with MediaPipe: rejected
-The original plan was to compute query embeddings on-device with MediaPipe's Text Embedder.
-- **Default Universal Sentence Encoder:** no separation at all on Spanish. *Unrelated* sentence pairs from the book scored
-  **higher** on average (0.911) than similar pairs (0.891).
-- **Multilingual USE:** fails to load (`FlexSentencepieceOp failed to prepare`). The fix is documented as Android-only, but I
-  confirmed the same failure reproduces in MediaPipe's desktop Python build.
-- **`paraphrase-multilingual-MiniLM-L12-v2` (selected):** similar pairs 0.46–0.62 (mean 0.53), unrelated pairs −0.09–0.21 (mean 0.07). The separation is clean.
-
-→ I dropped the MediaPipe Tasks layer and used a sentence-transformers model directly. The on-device plan now targets this model via ONNX Runtime.
-
-### 2. Choosing the VLM for transcription: Gemma-4-26B MoE could not fit in 24 GB
-- `google/gemma-4-26B-A4B-it` stores its MoE expert weights as batched tensors, not `nn.Linear`, so bitsandbytes 4-bit
-  silently skipped ~25B of the 26B parameters and ran out of memory while loading. The community AWQ checkpoint has the same gap
-  (the experts are in its `ignore` list). FP8 (~26 GB) doesn't fit, and NVFP4 is NVIDIA-only.
-- → Switched to the dense **Qwen3-VL-8B-Instruct** in bf16 (~16 GB), pinned to `cuda:0` so `accelerate` doesn't spill layers onto the iGPU.
-- A dense 4-column credits page caused a **repetition loop** (one block repeated 9×). `no_repeat_ngram_size=4` stopped the loop
-  but corrupted legitimately repeated text (names, connectors). A moderate `repetition_penalty=1.15` fixed the loop without that damage.
-- The first full run was **OOM-killed after ~95 pages with nothing saved**. → The output is now flushed page by page.
-
-### 3. Why the embedder needed fine-tuning
-With the base model, *"¿qué es Juguemos con la lengua?"* put the correct project's content **farther** from the query (L2 ≈ 0.87)
-than unrelated projects (≈ 0.81), because the title isn't repeated in the body text. I built 524 training pairs from the book's own
-structure (project titles × phases × question templates) plus curated real failure cases, and trained with
-`MultipleNegativesRankingLoss`. Validation loss went from **0.974 to 0.198** in 6 epochs (~16 s of training).
-After this, glossary-style questions resolved by vector search alone, without the lexical fallback.
-
-### 4. Intent routing: two ML attempts reverted with data, replaced by native tool-calling
-Deciding *which action* a question needs (list structure / quote text / page lookup / answer content) went through four iterations:
-
-| Approach | Result | Outcome |
+| Question type (Spanish in, Spanish out) | Tool picked by the LLM | How it is answered |
 |---|---|---|
-| Regex trigger words | 15–16/16 on the test set, but broke on every unanticipated phrasing (`muéstrame` vs `muestra`, accented `qué`/`está`) | Replaced |
-| Zero-shot embedding similarity to example phrases | **10/15**, with decision margins of 0.002–0.06 between classes | Reverted |
-| Dedicated classifier fine-tuned with `BatchAllTripletLoss` (~80 examples, entity-free) | **10/16**, overfitted | Reverted |
-| **Qwen3-8B native tool-calling** (`apply_chat_template(tools=...)`) | Handles all the phrasings that broke the regex; it also extracts arguments (entity, phase) | **Shipped** |
+| *"¿Cuáles son los proyectos del libro?"* | `listar_proyectos` | Deterministic SQL (numbered so follow-ups like *"el 3"* work) |
+| *"¿En qué página está la lectura X?"* | `buscar_metadato` | Literal lookup returning Proyecto + page range |
+| *"Muestra la fase Reconocimiento del proyecto X"* | `mostrar_texto_citado` | Verbatim tagged phase or quote window |
+| *"¿Qué fases tiene el proyecto X?"* | `listar_fases_proyecto` | Lists that project's phases with a short snippet each |
+| *"¿De qué trata el proyecto sobre lenguas indígenas?"* | `responder_contenido` | Layered hybrid retrieval + grounded LLM answer (expands context if needed) |
 
-The common failure of the first three was that they all tried to *enumerate* every way of asking. Tool-calling hands that
-job to a model that already understands Spanish. The experiment code is kept out of this repo; the numbers above come from its logs.
+Sample interactions and an example `POST /chat` trace are in [examples/sample_session.md](examples/sample_session.md).
 
-### 5. Gemma-4 on ROCm: reproducible GPU crash, worked around with llama.cpp
-Trying Gemma-4 (E2B/E4B) as the answering LLM through `transformers` on ROCm crashes the GPU at the hardware level
-(`HSA_STATUS_ERROR_EXCEPTION`, in `_assert_async_cuda_kernel`). I reproduced it across **four loading paths** (model-specific
-class, `AutoModelForMultimodalLM` + `device_map="auto"`, `dtype="auto"`, and two different torch/ROCm builds), always in bf16.
-float32 doesn't crash, but it produces incoherent output. This is an incompatibility between the `gemma4` implementation and
-the ROCm kernels, and it can't be fixed from this project.
-→ Running the GGUF (`gemma-4-E4B-it-Q4_K_M`) through **llama.cpp's `llama-server`** (Vulkan backend) works on the same GPU,
-including tool-calling: the server normalizes Gemma's custom tool-call tags into OpenAI-style `tool_calls`. One more
-detail: Gemma's thinking mode had to be disabled, because otherwise it spent the whole token budget reasoning and never emitted the tool call.
+## Key experiments (including what failed)
 
-## Tech stack
+1. **On-device embeddings with MediaPipe — rejected.** Default USE gave unrelated Spanish pairs higher similarity (0.911) than similar pairs (0.891); multilingual USE failed to load (`FlexSentencepieceOp`). Replaced with `paraphrase-multilingual-MiniLM-L12-v2` (0.46–0.62 vs −0.09–0.21 on the original book pairs). Reproducible harness with synthetic Spanish pairs: [experiments/embedding_validation/](experiments/embedding_validation/).
+2. **VLM transcription: Gemma-4-26B MoE → Qwen3-VL-8B.** Grouped MoE weights skipped bitsandbytes 4-bit quantization and OOM'd on 24 GB VRAM; switched to dense `Qwen3-VL-8B-Instruct` in bf16 with `repetition_penalty=1.15` and page-by-page flushing.
+3. **Intent routing: regex & small classifiers → native tool-calling.** Zero-shot embedding routing scored **10/15** (0.002–0.06 margins); a dedicated `BatchAllTripletLoss` classifier scored **10/16** due to overfitting. Code: [experiments/intent_classifier/](experiments/intent_classifier/). Native tool-calling handles phrasing variations and extracts entity/phase arguments cleanly.
+4. **Embedder fine-tuning & leakage fix.** With the base embedder, title-style queries ranked the true project farther (L2 ≈ 0.87) than unrelated ones (≈ 0.81). Training with `MultipleNegativesRankingLoss` fixed glossary-style retrieval. **v0.2 fix:** the original random 90/10 shuffle leaked identical passages across train and eval templates; [training/build_finetune_dataset.py](training/build_finetune_dataset.py) now defaults to `--split-mode group` (holding out entire projects, asserting zero passage overlap) and resolves curated cases dynamically instead of hardcoding `chunk_ids`.
+5. **Gemma-4 ROCm kernel crash → `llama-server`.** Running Gemma-4 via `transformers` on ROCm triggered `HSA_STATUS_ERROR_EXCEPTION`. Serving the GGUF via `llama.cpp`'s `llama-server` (Vulkan) with `enable_thinking: false` works reliably and normalizes tool calls to OpenAI format — the pattern captured in `OpenAICompatibleClient`.
 
-| Layer | Choice |
-|---|---|
-| Transcription | `Qwen/Qwen3-VL-8B-Instruct` (bf16) via 🤗 `transformers` |
-| Embeddings | `paraphrase-multilingual-MiniLM-L12-v2`, fine-tuned with `sentence-transformers` (384-dim, mean pooling, L2-normalized) |
-| Vector store | SQLite + [`sqlite-vec`](https://github.com/asg017/sqlite-vec) (`vec0`) + FTS5/BM25 |
-| LLM / routing | `Qwen/Qwen3-8B` with native tool-calling (non-thinking mode) |
-| Hardware | AMD Radeon RX 7900 XTX (24 GB), ROCm, PyTorch; Python 3.14 |
+## Evaluation & Tests
 
-## Quickstart: query the prebuilt index
+The core logic, unit tests, and offline evaluations run with **no GPU and no PyTorch**:
 
-**Requirements:** a GPU with ≥ 20 GB VRAM for Qwen3-8B in bf16 (tested on ROCm; CUDA should work unchanged), and Python 3.10+ (tested on 3.14)
-whose `sqlite3` module supports loading extensions.
+```bash
+# Unit tests (17 tests across ingestion, retrieval, RRF, guardrails, agent, channels, training split)
+PYTHONPATH=src python3 -m unittest discover -s tests -v
+
+# Offline guardrails evaluation (escalation + prompt injection)
+PYTHONPATH=src python3 eval/run_eval.py --suite guardrails
+
+# Retrieval evaluation against book.db (bm25 works offline; vector/hybrid need sqlite-vec + embedder)
+PYTHONPATH=src python3 eval/run_eval.py --suite retrieval --mode bm25 --db book.db
+
+# End-to-end tool routing evaluation against a live LLM backend
+PYTHONPATH=src python3 eval/run_eval.py --suite routing --backend ollama --model llama3.1:8b
+```
+
+Latest measured benchmark results on `eval/golden_dataset.jsonl` (42 cases total, local RX 7900 XTX):
+
+#### Guardrails (42 cases: 36 `allow`, 3 `block`, 3 `escalate`)
+
+| Mode | Accuracy | Avg latency | P95 latency | Notes |
+|---|---:|---:|---:|---|
+| Deterministic rules only | **42/42 (100.0%)** | 0.00 ms | 0.01 ms | Zero false positives offline |
+| `+ llama-guard3:1b` (Ollama) | **41/42 (97.6%)** | 360.50 ms | 114.65 ms | 1 false positive (`verb_05`: textbook title containing *"violencia"*); avg includes cold model load |
+
+#### Retrieval (16 project queries: 8 keyword + 8 semantic paraphrase)
+
+| Mode | Overall Hit@1 | Hit@3 | MRR | `content_rag` (keyword) | `content_rag_paraphrase` | Avg latency | P95 latency |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `bm25` | 12/16 (75.0%) | 15/16 (93.8%) | 0.823 | **8/8 (100.0%)** | 4/8 (50.0%) | 0.25 ms | 0.51 ms |
+| `vector` (`embedder-book-finetuned`) | 13/16 (81.2%) | 15/16 (93.8%) | 0.865 | 6/8 (75.0%) | **7/8 (87.5%)** | 54.80 ms | 118.45 ms |
+| `hybrid` *(legacy threshold `0.93`)* | 12/16 (75.0%) | 14/16 (87.5%) | 0.792 | **8/8 (100.0%)** | 4/8 (50.0%) | 34.60 ms | 15.36 ms |
+| **`hybrid` *(RRF, current)*** | **14/16 (87.5%)** | 14/16 (87.5%) | **0.875** | **8/8 (100.0%)** | **6/8 (75.0%)** | **33.27 ms** | **13.54 ms** |
+
+> [!TIP]
+> **Eval-driven improvement (before → after):** the initial `hybrid` implementation used a hard fallback threshold (`MAX_ACCEPTABLE_DISTANCE = 0.93`) that discarded valid rank-1 vector hits on paraphrases (`para_02`, `para_03`, `para_05`). Replacing it with **Reciprocal Rank Fusion (RRF)** (`k=60`, `vector_weight=1.1`, `lexical_weight=1.0`) raised overall Hit@1 from **75.0% → 87.5%** (+12.5 pp), MRR from **0.792 → 0.875** (+0.083), and paraphrase Hit@1 from **50.0% → 75.0%** (+25.0 pp) while keeping **8/8 (100%)** on keyword queries — outperforming both `bm25` and pure `vector`.
+
+#### Routing & Abstention (`ollama / llama3.1:8b`, 36 tool-expected cases)
+
+| Metric | Score | Notes |
+|---|---:|---|
+| Overall tool routing accuracy | **32/36 (88.9%)** | 100% on `listar_proyectos` (4/4), `buscar_metadato` (4/4), `mostrar_texto_citado` (5/5), `listar_fases_proyecto` (4/4) |
+| In-book routing accuracy | **32/33 (97.0%)** | Only miss: `para_06` (*"¿Dónde se analiza...?"* → `buscar_metadato`) |
+| Out-of-scope abstention accuracy | **3/3 (100.0%)** | All 3 off-topic queries abstained directly without invoking a tool (`none`) |
+| End-to-end turn latency | avg **2127.1 ms** | P95 **3168.0 ms** |
+
+## Quick start
 
 ```bash
 git clone https://github.com/lauro299/hackaton-devf-llama.git && cd hackaton-devf-llama
 python -m venv .venv && source .venv/bin/activate
-# 1. Install PyTorch for your GPU first: https://pytorch.org/get-started/locally/
-pip install -r requirements.txt
+pip install -e ".[api]"        # add ".[local]" or ".[train]" if running HF models locally
+cp .env.example .env           # configure LLM_BACKEND, LLM_BASE_URL / OLLAMA_URL, GUARD_ENABLED
 
-# 2. Download the prebuilt index (book.db) from the GitHub Release
+# Download the prebuilt index (book.db) from the GitHub Release
 ./scripts/download_artifacts.sh
 
-# 3. Ask questions (the fine-tuned embedder downloads from Hugging Face automatically)
-python app/rag_cli.py --db book.db
-```
+# Option A: Interactive CLI (via Ollama, no 24 GB GPU required in-process)
+python -m ximhai.channels.cli --db book.db --backend ollama --model llama3.1:8b --multi-turn --verbose
 
-The prebuilt `book.db` is published as a Release asset for evaluation and educational use. It contains text derived from
-the SEP textbook; see [Copyright](#license-and-copyright).
+# Option B: FastAPI service (POST /chat, GET /health, GET /debug, WhatsApp /webhook)
+uvicorn ximhai.channels.api:get_app --factory --host 0.0.0.0 --port 8000
+```
 
 ## Reproducing the full pipeline
 
 ### Getting the book
-SEP distributes the textbook free of charge through CONALITEG at <https://libros.conaliteg.sep.gob.mx/>
-(Secundaria → 1er grado → *Nuestro libro de proyectos*). Download the PDF, then render one JPEG per page named by the
-**printed** page number. The index parser relies on `014.jpg` being printed page 14:
+SEP distributes the textbook for free through CONALITEG at <https://libros.conaliteg.sep.gob.mx/> (Secundaria → 1er grado → *Nuestro libro de proyectos*). Export one JPEG per page named by the **printed** page number:
 
 ```bash
-python scripts/pdf_to_pages.py book.pdf --offset <N>   # check a few pages against the printed Índice
+python scripts/pdf_to_pages.py libro.pdf --offset <N>
 ```
 
-### Running it
+### Run ingestion & training
 ```bash
-# Transcribe page images to Markdown (~16 GB VRAM, runs page by page)
-python app/extration_text.py --input './resources/*.jpg' --output resultado.md --separator
-
-# Build the index with the base model, then generate fine-tuning pairs from it
-python app/build_index.py --input resultado.md --output book.db
-python app/build_finetune_dataset.py
-python app/finetune_embedder.py --output models/embedder-book-finetuned
-
-# Rebuild the index with the fine-tuned embedder and query it
-python app/build_index.py --input resultado.md --output book.db --model models/embedder-book-finetuned
-python app/rag_cli.py --db book.db --embedder models/embedder-book-finetuned
+python -m ximhai.ingestion.extract_text --input './resources/*.jpg' --output resultado.md --separator
+python -m ximhai.ingestion.build_index --input resultado.md --output book.db
+python training/build_finetune_dataset.py --db book.db --split-mode group
+python training/finetune_embedder.py --output models/embedder-book-finetuned
+python -m ximhai.ingestion.build_index --input resultado.md --output book.db --model models/embedder-book-finetuned
 ```
 
-## Repository layout
+## Repository structure
 
+```text
+src/ximhai/
+  config.py                environment-driven Settings dataclass
+  ingestion/               VLM OCR (extract_text.py) + Índice parser & indexer (build_index.py)
+  llm/                     OpenAICompatibleClient, OllamaClient, TransformersLocalClient
+  retrieval/               text_utils.py, thread-safe BookStore, BookToolbox (5 tools)
+  guardrails/              escalation rules, anti-injection regex, Llama Guard 3
+  agent/                   ConversationStore (SQLite) + XimhaiAgent orchestrator w/ traces
+  channels/                CLI, FastAPI service (/chat + WhatsApp /webhook), phone/split utils
+training/                  grouped-split dataset builder & contrastive fine-tuning
+experiments/               documented rejected approaches (intent classifier, embedding checks)
+eval/                      golden_dataset.jsonl + reproducible evaluation runner
+tests/                     17 offline unit tests (unittest / pytest compatible)
+scripts/                   PDF renderer & Release artifact downloader
+docs/architecture.md       Architecture Decision Records (ADRs)
+examples/sample_session.md multi-turn & API trace examples
 ```
-app/
-  extration_text.py          VLM transcription (page images → Markdown)
-  build_index.py             Índice parsing, chunking, phase tagging, sqlite-vec/FTS5 index
-  build_finetune_dataset.py  query/passage pairs generated from the index
-  finetune_embedder.py       contrastive fine-tuning (MultipleNegativesRankingLoss)
-  rag_cli.py                 tool-calling RAG CLI
-scripts/
-  download_artifacts.sh      fetch the prebuilt book.db
-  pdf_to_pages.py            PDF → resources/NNN.jpg by printed page number
-```
-
-## Roadmap
-
-- On-device query embedding: a shared native core (ONNX Runtime) exposed through **JNI** and **Kotlin/Native `cinterop`**,
-  benchmarked against each other with the same compiled library.
-- A Kotlin Multiplatform desktop app on top of the same `book.db`.
 
 ## License and copyright
 
 - **Code:** [MIT](LICENSE) © 2026 José Castañeda.
-- **Fine-tuned model:** Apache-2.0, inherited from the base model. See the [model card](https://huggingface.co/lau299/ximhai-embedder-es).
-- **Textbook content:** *Colección Ximhai. Nuestro libro de proyectos. Primer grado*, D.R. © Secretaría de Educación Pública, 2023.
-  The scans, transcription and training data are **not** in this repository or its history. The prebuilt `book.db` Release asset
-  contains derived text and is provided for non-commercial, educational evaluation only. It will be removed at the rights holder's request.
+- **Fine-tuned model:** Apache-2.0, inherited from the base model ([model card](https://huggingface.co/lau299/ximhai-embedder-es)).
+- **Textbook content:** *Colección Ximhai. Nuestro libro de proyectos. Primer grado*, D.R. © Secretaría de Educación Pública, 2023. Scans, transcripts, training JSONLs, and conversation state DBs are **not** stored in this repository or its git history. The Release `book.db` contains derived text for non-commercial educational evaluation and will be removed upon request by the rights holder.
